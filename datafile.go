@@ -26,13 +26,15 @@ type DataFile struct {
 }
 
 func openDataFile(dir string, id uint32, writable bool) (*DataFile, error){
-	path := dataFileName(dir, id)
+	return openDataFileAt(dataFileName(dir, id), id, writable)
+}
 
+//openDataFileAt is openDataFile with an explicit path 
+func openDataFileAt(path string, id uint32, writable bool) (*DataFile, error) {
 	flag := os.O_RDONLY
 	if writable {
 		flag = os.O_RDWR | os.O_CREATE | os.O_APPEND
 	}
-
 	f, err := os.OpenFile(path, flag, 0o644)
 	if err != nil {
 		return nil, err
@@ -42,13 +44,15 @@ func openDataFile(dir string, id uint32, writable bool) (*DataFile, error){
 		f.Close()
 		return nil, err
 	}
-
 	d := &DataFile{id: id, path: path, f: f, writable: writable}
 	d.size.Store(st.Size())
 	return d, nil
 }
+//seal marks the merged file read-only. Used for merge outputs after they are final.
+func (d *DataFile) seal() {d.writable = false}
 
 func (d *DataFile) ID() uint32 {return d.id}
+
 func (d *DataFile) Size() int64 { return d.size.Load() }
 
 func (d *DataFile) Append(rec *Record) (offset int64, size int, err error){

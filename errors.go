@@ -12,4 +12,5 @@ var (
 	ErrKeyNotFound         = errors.New("gocask: key not found")
 	ErrClosed              = errors.New("gocask: database is closed")
 	ErrRecoveryUnsupported = errors.New("gocask: directory already has data files; recovery is not implemented yet")
+	ErrLocked = errors.New("gocask: directory is locked by another DB instance")
 )

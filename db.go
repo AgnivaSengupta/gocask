@@ -5,15 +5,22 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	// "path/filepath"
+	"path/filepath"
 	"sync"
 	"time"
 )
+
+const DefaultMaxFileSize = 64 << 20		// 64 MiB
 
 type Options struct {
 	// SyncOnPut fsyncs after every write: durable, but much slower.
 	SyncOnPut bool
 
+	// MaxFileSize is the size at which the active file is sealed and a new
+	// one started. A single record larger than this gets a file to itself.
+	// Zero means DefaultMaxFileSize.
+	MaxFileSize int64
+	
 	// RepairCorruptTail makes Open truncate the newest file at the first
 	// corrupt record instead of failing. DANGER: if the corruption is in the
 	// middle of the file (bit rot, not a crash), every record after it is
@@ -21,33 +28,78 @@ type Options struct {
 	RepairCorruptTail bool
 }
 
+func (o Options) withDefaults() Options {
+	if o.MaxFileSize <= 0 {
+		o.MaxFileSize = DefaultMaxFileSize
+	}
+	return o
+}
+
 type DB struct {
 	mu	sync.RWMutex
 	dir string
 	opts Options
+	lock *dirLock
 	active *DataFile
 	files	map[uint32]*DataFile
 	keydir	*keydir
 	lastTS	uint64
 	closed	bool
+	failed	error
+}
+
+func (db *DB) checkWritable() error {
+	if db.closed {
+		return ErrClosed
+	}
+	return db.failed
+}
+
+func (db *DB) poison(err error) error {
+	db.failed = fmt.Errorf("gocask: store is read-only after a failed merge (reopen to recover): %w", err)
+	return db.failed
 }
 
 func Open(dir string, opts Options) (*DB, error) {
+	opts = opts.withDefaults()
+	
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	ids, err := listDataFileIDs(dir)
+	// lock before touching any file
+	lock, err := lockDir(dir)
 	if err != nil {
 		return nil, err
 	}
 
+	// Leftovers from a merge that crashed before committing. Recovery never
+	// reads them and the inputs they were copied from are intact, so delete.
+	if tmps, err := filepath.Glob(filepath.Join(dir, "*"+dataFileExt+".tmp")); err == nil {
+		for _, p := range tmps {
+			os.Remove(p)
+		}
+	}
+	
 	db := &DB{
 		dir:    dir,
 		opts:   opts,
+		lock: 	lock,
 		files:  make(map[uint32]*DataFile),
 		keydir: newKeydir(),
 	}
-
+	// any failure below releases the lock
+	committed := false
+	defer func() {
+		if !committed {
+			db.closeFiles()
+			lock.unlock()
+		}
+	}()
+	
+	ids, err := listDataFileIDs(dir)
+	if err != nil {
+		return nil, err
+	}
 	fresh := len(ids) == 0
 	if fresh {
 		ids = []uint32{1}
@@ -58,13 +110,11 @@ func Open(dir string, opts Options) (*DB, error) {
 
 		df, err := openDataFile(dir, id, newest)
 		if err != nil {
-			db.closeFiles()
 			return nil, err
 		}
 		db.files[id] = df
 
 		if err := db.recoverFile(df, newest); err != nil {
-			db.closeFiles()
 			return nil, err
 		}
 		if newest {
@@ -74,10 +124,10 @@ func Open(dir string, opts Options) (*DB, error) {
 
 	if fresh {
 		if err := syncDir(dir); err != nil { // make the new file's directory entry durable
-			db.closeFiles()
 			return nil, err
 		}
 	}
+	committed = true
 	return db, nil
 }
 
@@ -97,30 +147,86 @@ func (db *DB) nextTimestamp() uint64 {
 	return now
 }
 
-func (db *DB) Put(key, value []byte) error {
-	db.mu.Lock()
-	defer db.mu.Unlock()
-	if db.closed {
-		return ErrClosed
+// appendRecord writes  rec to active file, rotating if it does not fit.
+// Caller holds the db.mu (write). Returns the keydir entry for the record.
+func (db *DB) appendRecord(rec *Record) (entry, error){
+	if err := rec.Validate(); err != nil {
+		return entry{}, err
 	}
 
-	rec := &Record{Timestamp: db.nextTimestamp(), Key: key, Value: value}
-	offset, size, err := db.active.Append(rec)
-	if err != nil {
-		return err
-	}
-	if db.opts.SyncOnPut {
-		if err := db.active.Sync(); err != nil {
-			return err
+	need := int64(HeaderSize+ len(rec.Key) + len(rec.Value))
+	if db.active.Size() > 0 && db.active.Size()+need > db.opts.MaxFileSize {
+		if err := db.rotate(); err != nil {
+			return entry{}, err
 		}
 	}
 
-	db.keydir.put(key, entry{ // 2. ...then the index
-		fileID:    db.active.ID(),
-		offset:    offset,
-		size:      uint32(size),
+	offset, size, err := db.active.Append(rec)
+	if err != nil{
+		return entry{}, err
+	}
+	if db.opts.SyncOnPut{
+		if err := db.active.Sync(); err != nil{
+			return entry{}, err
+		}
+	}
+
+	return entry{
+		fileID: db.active.ID(),
+		offset: offset,
+		size: uint32(size),
 		timestamp: rec.Timestamp,
-	})
+	}, nil
+}
+
+
+// rotate seals the active file and starts a new one. Caller holds the db.mu (write)
+func (db *DB) rotate() error {
+	old := db.active
+	if err := old.Sync(); err != nil {
+		return err
+	}
+
+	newFile, err := openDataFile(db.dir, old.ID()+1, true)
+	if err != nil {
+		return err
+	}
+	undo := func(){
+		newFile.Close()
+		os.Remove(newFile.path)
+	}
+
+	if err := syncDir(db.dir); err != nil {
+		undo()
+		return err
+	}
+
+	readOnly, err := openDataFile(db.dir, old.ID(), false)
+	if err != nil {
+		undo()
+		return err
+	}
+
+	db.files[old.ID()] = readOnly
+	db.files[newFile.ID()] = newFile
+	db.active = newFile
+	old.Close()
+	return nil
+}
+
+func (db *DB) Put(key, value []byte) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if err := db.checkWritable(); err != nil {
+		return err
+	}
+
+	rec := &Record{Timestamp: db.nextTimestamp(), Key: key, Value: value}
+	e, err := db.appendRecord(rec)
+	if err != nil {
+		return err
+	}
+	db.keydir.put(key, e)
 	return nil
 }
 
@@ -153,21 +259,16 @@ func (db *DB) Get (key []byte) ([]byte, error) {
 func (db *DB) Delete (key []byte) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	if db.closed {
-		return ErrClosed
+	if err := db.checkWritable(); err != nil {
+		return err
 	}
 	if _, ok := db.keydir.get(key); !ok {
 		return nil // nothing to delete, so write nothing
 	}
 
 	rec := &Record{Timestamp: db.nextTimestamp(), Key: key, Tombstone: true}
-	if _, _, err := db.active.Append(rec); err != nil {
+	if _, err := db.appendRecord(rec); err != nil {
 		return err
-	}
-	if db.opts.SyncOnPut {
-		if err := db.active.Sync(); err != nil {
-			return err
-		}
 	}
 	db.keydir.delete(key)
 	return nil
@@ -206,6 +307,9 @@ func (db *DB) Close() error {
 		if err := f.Close(); err != nil {
 			errs = append(errs, err)
 		}
+	}
+	if err := db.lock.unlock(); err != nil {
+		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
 }

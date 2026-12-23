@@ -30,7 +30,7 @@ type Record struct {
 // validates whether a record is correct and can be encoded
 func (rec *Record) Validate() error {
 	if rec == nil {
-		return errors.New("gocask nil record")
+		return ErrNilRecord
 	}
 	if len(rec.Key) == 0 {
 		return ErrInvalidKey
@@ -132,13 +132,6 @@ func Decode (r io.Reader) (*Record, int64, error) {
 	if crc != storedCRC {
 		return nil, bytesRead, ErrCorrupt
 	}
-
-	// Extract key and value.
-	key := make([]byte, int(keySize))
-	value := make([]byte, int(valueSize))
-
-	copy(key, body[:keySize])
-	copy(value, body[keySize:])
 
 	return &Record{
 		Timestamp: timestamp,
